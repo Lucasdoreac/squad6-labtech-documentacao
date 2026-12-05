@@ -1,114 +1,6 @@
 #!/usr/bin/env python3
-"""Gera o relatório acadêmico a partir dos Markdown e diagramas da entrega."""
-from pathlib import Path
-import re, html
-from reportlab import rl_config
-rl_config.useA85 = 1
-from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import ParagraphStyle
-from reportlab.lib.units import mm
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.pdfbase import pdfdoc
-# Fontes TrueType criam streams Flate explícitos sem ASCII85; adicioná-lo
-# antes da serialização faz ReportLab calcular comprimentos e xref corretos.
-_original_stream_format = pdfdoc.PDFStream.format
-def _ascii_stream_format(self, document):
-    if self.filters is not None and 'Filter' not in self.dictionary.dict:
-        filters = list(self.filters)
-        if not any(getattr(f, 'pdfname', '') == 'ASCII85Decode' for f in filters):
-            self.filters = [pdfdoc.PDFBase85Encode] + filters
-    return _original_stream_format(self, document)
-pdfdoc.PDFStream.format = _ascii_stream_format
-from reportlab.platypus import (BaseDocTemplate, PageTemplate, Frame, Paragraph,
-    Spacer, PageBreak, NextPageTemplate, Image, KeepTogether, HRFlowable)
-from PIL import Image as PILImage
-
-BASE = Path(__file__).resolve().parent
-OUT = BASE / 'Relatorio-Squad-6.pdf'
-pdfmetrics.registerFont(TTFont('DejaVu', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'))
-pdfmetrics.registerFont(TTFont('DejaVu-Bold', '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'))
-pdfmetrics.registerFontFamily('DejaVu', normal='DejaVu', bold='DejaVu-Bold', italic='DejaVu', boldItalic='DejaVu-Bold')
-NAVY = colors.HexColor('#16324f'); BLUE = colors.HexColor('#28618b'); GRAY = colors.HexColor('#536273')
-styles = {
- 'body': ParagraphStyle('body', fontName='DejaVu', fontSize=9.1, leading=13.4, textColor=colors.HexColor('#1b2834'), spaceAfter=5, splitLongWords=1),
- 'bullet': ParagraphStyle('bullet', fontName='DejaVu', fontSize=9, leading=13, leftIndent=12, firstLineIndent=-9, spaceAfter=4, splitLongWords=1),
- 'table': ParagraphStyle('table', fontName='DejaVu', fontSize=8.7, leading=12.7, leftIndent=8, spaceAfter=7, splitLongWords=1),
- 'h1': ParagraphStyle('h1', fontName='DejaVu-Bold', fontSize=17, leading=22, textColor=NAVY, spaceBefore=3, spaceAfter=12, keepWithNext=1),
- 'h2': ParagraphStyle('h2', fontName='DejaVu-Bold', fontSize=12, leading=16, textColor=BLUE, spaceBefore=11, spaceAfter=6, keepWithNext=1),
- 'h3': ParagraphStyle('h3', fontName='DejaVu-Bold', fontSize=10.2, leading=14, textColor=NAVY, spaceBefore=8, spaceAfter=4, keepWithNext=1),
- 'caption': ParagraphStyle('caption', fontName='DejaVu', fontSize=8.4, leading=12, textColor=GRAY, spaceAfter=5, splitLongWords=1),
- 'cover': ParagraphStyle('cover', fontName='DejaVu-Bold', fontSize=26, leading=33, textColor=NAVY, spaceAfter=18),
- 'subtitle': ParagraphStyle('subtitle', fontName='DejaVu', fontSize=13, leading=19, textColor=BLUE, spaceAfter=14),
-}
-
-def inline(text):
-    # Preserva o destino dos links no texto extraível e também como link clicável.
-    parts = []
-    pattern = re.compile(r'\[([^\]]+)\]\(([^)]+)\)')
-    last = 0
-    def format_plain(s):
-        s = html.escape(s, quote=False)
-        s = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', s)
-        s = re.sub(r'`([^`]+)`', r'\1', s)
-        return s
-    for m in pattern.finditer(text):
-        parts.append(format_plain(text[last:m.start()]))
-        label, url = m.groups()
-        label, url_esc = html.escape(label), html.escape(url, quote=True)
-        if url.startswith(('https://','http://')):
-            parts.append(f'<link href="{url_esc}" color="#28618b">{label}</link> ({html.escape(url)})')
-        else:
-            parts.append(f'{label} ({html.escape(url)})')
-        last = m.end()
-    parts.append(format_plain(text[last:]))
-    return ''.join(parts)
-
-def P(text, style='body'):
-    return Paragraph(inline(text), styles[style])
-
-def md_flowables(path):
-    lines = path.read_text(encoding='utf-8').splitlines()
-    result=[]; i=0
-    while i < len(lines):
-        line=lines[i].strip()
-        if not line:
-            i+=1; continue
-        if line.startswith('|'):
-            rows=[]
-            while i < len(lines) and lines[i].strip().startswith('|'):
-                rows.append([c.strip() for c in lines[i].strip().strip('|').split('|')]); i+=1
-            if len(rows)>1 and all(re.fullmatch(r':?-{3,}:?', c.replace(' ','')) for c in rows[1]):
-                headers=rows[0]
-                for row in rows[2:]:
-                    entries=[]
-                    for j, cell in enumerate(row):
-                        if cell:
-                            label=headers[j] if j < len(headers) else f'Coluna {j+1}'
-                            entries.append('**'+label+':** '+cell)
-                    result.append(P('  ·  '.join(entries),'table'))
-            else:
-                for row in rows: result.append(P(' · '.join(row),'table'))
-            continue
-        m=re.match(r'^(#{1,3})\s+(.*)',line)
-        if m:
-            result.append(P(m.group(2), 'h'+str(len(m.group(1)))))
-        elif re.match(r'^[-*]\s+',line):
-            result.append(P('• '+re.sub(r'^[-*]\s+','',line),'bullet'))
-        elif re.match(r'^\d+\.\s+',line):
-            result.append(P(line,'bullet'))
-        else:
-            # Markdown contíguo é um parágrafo; quebras de linha são preservadas como espaço.
-            block=[line]; i+=1
-            while i<len(lines):
-                nxt=lines[i].strip()
-                if not nxt or re.match(r'^(#{1,3}\s|[-*]\s|\d+\.\s|\|)',nxt): break
-                block.append(nxt); i+=1
-            result.append(P(' '.join(block))); continue
-        i+=1
-    return result
+"""Gera o relatório acadêmico da entrega."""
+from pdf_componentes import *
 
 def page(canvas, doc):
     w,h = doc.pagesize
@@ -126,7 +18,7 @@ for name, size in [('portrait',portrait),('wide',wide)]:
     frame=Frame(20*mm, 21*mm, w-40*mm, h-39*mm, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0, id=name)
     doc.addPageTemplates(PageTemplate(id=name, frames=[frame], pagesize=size, onPage=page))
 
-story=[Spacer(1,48*mm), P('RELATÓRIO ACADÊMICO','subtitle'), Paragraph('Reservas UDF<br/>Squad 6', styles['cover']), HRFlowable(width='100%', color=BLUE, thickness=1), Spacer(1,9*mm), P('Modelagem UML, backlog de produto e especificação funcional e técnica','subtitle'), Spacer(1,15*mm), P('**Integrante:** Lucas Dórea Cardoso — único integrante da Squad 6.'), P('**Assistência de IA:** material elaborado com apoio de inteligência artificial; revisão e validação acadêmica cabem ao integrante.'), P('**Data da investigação:** 26/11/2026.'), Spacer(1,8*mm), P('**Limites da investigação:** análise de fontes públicas e documentação histórica. Não houve teste autenticado, teste de backend, criação de evento ou chamada de escrita à API. As regras e os fluxos propostos dependem de validação.'), PageBreak()]
+story=[Spacer(1,48*mm), P('RELATÓRIO ACADÊMICO','subtitle'), Paragraph('Reservas UDF<br/>Squad 6', styles['cover']), HRFlowable(width='100%', color=BLUE, thickness=1), Spacer(1,9*mm), P('Modelagem UML, backlog de produto e especificação funcional e técnica','subtitle'), Spacer(1,15*mm), P('**Integrante:** Lucas Dórea Cardoso — único integrante da Squad 6.'), P('**Assistência de IA:** material elaborado com apoio de inteligência artificial; revisão por Lucas e validação acadêmica ainda pendentes.'), P('**Data da investigação:** 26/11/2026. **Preparação local desta versão:** 28/11/2026.'), Spacer(1,8*mm), P('**Limites da investigação:** análise de fontes públicas e documentação histórica. Não houve sessão autenticada nem criação de evento ou reserva confirmada. Uma tentativa de acesso foi rejeitada com HTTP 400; a causa e a política efetiva não foram confirmadas. As regras e os fluxos propostos dependem de validação.'), PageBreak()]
 # Inclui integralmente as três fontes finalizadas; cabeçalhos e itens de tabela tornam-se parágrafos.
 for idx, filename in enumerate(['MODELAGEM.md','BACKLOG.md','ESPECIFICACAO.md','ESPECIFICACAO-parte-2.md']):
     if idx: story.append(PageBreak())
@@ -140,13 +32,107 @@ for template,title,filename,legend,source in figures:
     story.extend([NextPageTemplate(template),PageBreak(),P(title,'h1'),P('**Legenda:** '+legend,'caption'),P('**Fonte:** elaboração com assistência de IA a partir de '+source,'caption'),Spacer(1,3*mm)])
     png=BASE/'diagramas'/filename
     if not png.exists():
-        import subprocess
-        subprocess.run(['dot', '-Tpng', str(png.with_suffix('.dot')), '-o', str(png)], check=True)
+        import shutil, subprocess
+        dot_source = png.with_suffix('.dot')
+        svg_source = png.with_suffix('.svg')
+        if shutil.which('dot') and dot_source.exists():
+            subprocess.run(['dot', '-Tpng', str(dot_source), '-o', str(png)], check=True)
+        elif svg_source.exists():
+            import cairosvg
+            cairosvg.svg2png(url=str(svg_source), write_to=str(png))
+        else:
+            raise FileNotFoundError(f'Diagrama sem renderização ou fonte SVG/DOT: {png}')
     iw,ih=PILImage.open(png).size
     w,h=wide if template=='wide' else portrait
     maxw=w-40*mm; maxh=h-84*mm
     scale=min(maxw/iw,maxh/ih)
     story.append(Image(str(BASE/'diagramas'/filename),width=iw*scale,height=ih*scale,hAlign='CENTER'))
+
+# Captura real, anterior ao login; os fragmentos base64 recompõem exatamente o JPEG documentado.
+import base64, io
+pieces=sorted((BASE/'evidencias').glob('organizador-2026-11-26.parte-*.b64'))
+if not pieces:
+    raise FileNotFoundError('Captura de evidência ausente')
+image_bytes=base64.b64decode(''.join(x.read_text() for x in pieces), validate=True)
+evidence_image=io.BytesIO(image_bytes)
+iw,ih=PILImage.open(evidence_image).size
+w,h=wide
+scale=min((w-40*mm)/iw,(h-90*mm)/ih)
+evidence_image.seek(0)
+story.extend([NextPageTemplate('wide'),PageBreak(),P('Evidência — tela pública do organizador','h1'),P('Captura real de 26/11/2026, em https://labtech.dwcorp.com.br/organizer, antes do login. Mostra campo de e-mail e botão Próximo; não comprova autenticação ou operação do sistema.','caption'), P('Imagem reduzida e convertida para JPEG; EVIDENCIAS.md registra limites e contexto.','caption'),Spacer(1,3*mm),Image(evidence_image,width=iw*scale,height=ih*scale,hAlign='CENTER')])
+
+# Capturas originais do ambiente de staging, sem dados de usuário.
+# O SHA-256 garante que todos os fragmentos reconstituem o PNG original.
+import hashlib
+staging_figures = [
+    ('staging-home-2026-11-26', '17aacf01b793492ffa8f0cac5891d365d2d3b2a60a91ff1bfeb6738552d03565', 'Evidência de staging — página inicial', 'Captura real de 26/11/2026 da página inicial do staging em https://reservas-staging-web.onrender.com/. A interface exibe a opção Organizador; não é a produção LabTech.'),
+    ('staging-organizador-2026-11-26', '6a191bad5d22c4236dc95e86eaa43046750d12b4b75d8d4b912c5ea1c1d3ff75', 'Evidência de staging — tela pública do organizador', 'Captura real de 26/11/2026 do staging em https://reservas-staging-web.onrender.com/, antes do login: campo de e-mail vazio e botão Próximo. Não é a produção LabTech.'),
+]
+for prefix, expected_sha, title, caption in staging_figures:
+    fragments = sorted((BASE/'evidencias').glob(prefix+'.parte-*.b64'))
+    if not fragments:
+        raise FileNotFoundError(f'Captura de staging ausente: {prefix}')
+    content = base64.b64decode(''.join(p.read_text(encoding='ascii') for p in fragments), validate=True)
+    if hashlib.sha256(content).hexdigest() != expected_sha:
+        raise ValueError(f'Integridade da captura de staging inválida: {prefix}')
+    image = io.BytesIO(content)
+    iw, ih = PILImage.open(image).size
+    scale = min((wide[0]-40*mm)/iw, (wide[1]-100*mm)/ih)
+    image.seek(0)
+    story.extend([NextPageTemplate('wide'), PageBreak(), P(title, 'h1'), P(caption, 'caption'), P('Sem dados de usuário. Login não comprovado; a requisição POST de login estava pendente. A captura não comprova operação autenticada, backend ou reservas.', 'caption'), Spacer(1, 3*mm), Image(image, width=iw*scale, height=ih*scale, hAlign='CENTER')])
+
+# Complemento preserva o roteiro útil da p. 19 do relatório publicado de 20 páginas.
+# A nota técnica Java da p. 20 não estabelece vínculo com a implantação e é omitida nesta preparação.
+story.extend([NextPageTemplate('portrait'), PageBreak(), P('Complemento integrado — estudo e apresentação', 'h1'),
+    P('Preparação local: 28/11/2026. Relatório-base histórico de referência (não este documento atual): a versão anterior de 20 páginas na branch docs/pagina-labtech-rascunho. O roteiro de apresentação e os limites de revisão foram preservados; a nota histórica Java da cópia anterior foi retirada porque não comprova relação com a aplicação atual ou com o Squad 6.', 'body'),
+    P('Limites e honestidade', 'h2'),
+    P('As três páginas de capturas reais já presentes no relatório-base foram preservadas; duas novas capturas reais de 28/11 estão acrescentadas adiante. Não houve teste do MVP, acesso autenticado, operação de escrita ou demonstração funcional. Lucas ainda precisa revisar o material e não se declara validação institucional. Lucas relatou chamadas com Darlas, mas não há registros preservados; não se atribuem quantidade, data, duração, pauta, conteúdo, encaminhamentos ou decisões, nem participação de Darlas em reunião do grupo.', 'body'),
+    P('Roteiro de apresentação — 30 minutos', 'h2')])
+for interval, focus in [
+    ('00:00–02:00','Objetivo e limites: análise documental, não homologação; apresentar os rótulos de evidência.'),
+    ('02:00–05:00','Objetivo proposto e percurso sugerido; envio para análise não equivale a reserva aprovada.'),
+    ('05:00–09:00','Fontes e níveis de evidência; código do cliente não prova resposta ou persistência no backend.'),
+    ('09:00–15:00','UML: ações/elementos observados versus relações e ordem inferidas; execução não validada.'),
+    ('15:00–20:00','Requisitos e critérios de aceite como propostas, não resultados testados ou aprovados.'),
+    ('20:00–24:00','Backlog e método: prioridades sugeridas, não tarefas concluídas ou cronograma acordado.'),
+    ('24:00–27:00','Pendências, ausência de testes e relato sobre Darlas sem registros preservados.'),
+    ('27:00–30:00','Síntese e perguntas sobre a documentação; manter explícito o que ainda não foi validado.')]:
+    story.append(P(f'**{interval}** — {focus}', 'bullet'))
+story.append(P('Vocabulário: OBSERVADO = consta em fonte/artefato, sem provar execução; INFERIDO = interpretação que requer confirmação; PROPOSTO = orientação para revisão, não regra institucional aprovada.', 'caption'))
+
+# Integra os arquivos de apoio entregues, explicitando que são estudo assistido por IA.
+for title, path in [
+    ('Material de apoio — requisitos e comparação', BASE/'material-estudo'/'requisitos-e-comparacao.md'),
+    ('Comparação estrutural — modelo Squad 3 e relatório atual Squad 6', BASE/'material-estudo'/'comparacao-modelo-squad3-vs-relatorio-atual.md'),
+    ('Fontes e ressalvas dos diagramas de estudo', BASE/'material-estudo'/'diagramas'/'README.md')]:
+    story.extend([NextPageTemplate('portrait'), PageBreak(), P(title, 'h1')])
+    story.extend(md_flowables(path))
+
+# Diagramas de estudo: apresentados como propostas, não arquitetura implantada.
+study_figures = [
+    ('portrait','Estudo — casos de uso','01-casos-de-uso.png','Capacidades visíveis no cliente; não demonstram execução. Estudo assistido por IA, sujeito à revisão de Lucas.'),
+    ('wide','Estudo — classes conceituais','02-classes-conceituais.png','DTOs de repositório candidato; relações tracejadas são hipóteses, sem cardinalidades. Identidade do deployment não confirmada.'),
+    ('wide','Estudo — atividade por categorias','03-atividade-categorias.png','Ramo de navegação conferido no cliente; bloco de API é candidato, não comprovação de servidor implantado.')]
+for template, title, filename, caption in study_figures:
+    story.extend([NextPageTemplate(template), PageBreak(), P(title, 'h1'),
+        P(caption + ' Diagramas preliminares, não definitivos; não validam backend, implantação ou comportamento operacional.', 'caption')])
+    png = BASE/'material-estudo'/'diagramas'/filename
+    iw, ih = PILImage.open(png).size
+    w, h = wide if template == 'wide' else portrait
+    scale = min((w-40*mm)/iw, (h-80*mm)/ih)
+    story.append(Image(str(png), width=iw*scale, height=ih*scale, hAlign='CENTER'))
+
+# Capturas reais novas, datadas de 28/11/2026, verificadas sem dados pessoais visíveis.
+new_screenshots = [
+    ('app-home-2026-11-28.png', 'Captura real — home pública', 'Captura de tela real de 28/11/2026. Mostra somente a página inicial pública; não comprova autenticação, backend ou reserva.'),
+    ('organizer-email-gate-2026-11-28.png', 'Captura real — acesso do organizador', 'Captura de tela real de 28/11/2026. Campo de e-mail vazio; não comprova envio de link, autenticação, backend ou reserva.')]
+for filename, title, caption in new_screenshots:
+    path = BASE/'material-estudo'/'evidencias'/filename
+    iw, ih = PILImage.open(path).size
+    scale = min((wide[0]-40*mm)/iw, (wide[1]-95*mm)/ih)
+    story.extend([NextPageTemplate('wide'), PageBreak(), P(title, 'h1'), P(caption + ' Sem informação pessoal visível.', 'caption'),
+        Image(str(path), width=iw*scale, height=ih*scale, hAlign='CENTER')])
+
 doc.build(story)
 # Comentário binário tradicional do cabeçalho PDF: normalização estritamente 1:1,
 # sem mexer em streams nem alterar offsets de xref.
